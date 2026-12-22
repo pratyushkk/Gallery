@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -118,6 +119,10 @@ fun ViewerScreen(
                     }
                 }
 
+                val videoAutoplay by remember(context) {
+                    com.gallery.app.core.settings.AppSettings(context).videoAutoplay
+                }.collectAsState(initial = false)
+
                 // Fullscreen Pager
                 HorizontalPager(
                     state = pagerState,
@@ -128,6 +133,8 @@ fun ViewerScreen(
                     if (item.isVideo) {
                         ViewerVideoPlayer(
                             item = item,
+                            isActive = page == pagerState.currentPage,
+                            autoPlay = videoAutoplay,
                             onTap = { showControls = !showControls }
                         )
                     } else {
@@ -269,20 +276,24 @@ fun ViewerScreen(
                                                 }
                                             }
                                     ) {
-                                        val filmstripRequest = remember(item.uri) {
+                                        val filmstripRequest = remember(item.uri, item.dateModified) {
                                             ImageRequest.Builder(context)
                                                 .data(item.uri)
-                                                .memoryCacheKey("${item.uri}_filmstrip")
+                                                .memoryCacheKey("${item.uri}_${item.dateModified}_thumb")
                                                 .size(160)
                                                 .precision(coil.size.Precision.INEXACT)
                                                 .allowHardware(true)
                                                 .allowRgb565(false)
                                                 .crossfade(false)
+                                                .setParameter(
+                                                    com.gallery.app.core.media.MediaStoreThumbnailFetcher.Factory.PARAM_IS_THUMBNAIL,
+                                                    true
+                                                )
                                                 .build()
                                         }
                                         AsyncImage(
                                             model = filmstripRequest,
-                                            contentDescription = null,
+                                            contentDescription = item.displayName,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
                                         )
@@ -318,7 +329,15 @@ fun ViewerScreen(
                                             putExtra(Intent.EXTRA_STREAM, it.uri)
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
-                                        context.startActivity(Intent.createChooser(shareIntent, "Share"))
+                                        runCatching {
+                                            context.startActivity(Intent.createChooser(shareIntent, "Share"))
+                                        }.onFailure {
+                                            android.widget.Toast.makeText(
+                                                context,
+                                                "No app available to share",
+                                                android.widget.Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
                                     }
                                 }
                             )
@@ -444,10 +463,24 @@ private fun ViewerZoomableImage(
     val context = LocalContext.current
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
     var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
+    var containerSize by remember(item.id) { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+
+    fun clampOffset(candidate: Offset, currentScale: Float): Offset {
+        if (currentScale <= 1f || containerSize.width == 0 || containerSize.height == 0) {
+            return Offset.Zero
+        }
+        val maxX = (containerSize.width * (currentScale - 1f)) / 2f
+        val maxY = (containerSize.height * (currentScale - 1f)) / 2f
+        return Offset(
+            x = candidate.x.coerceIn(-maxX, maxX),
+            y = candidate.y.coerceIn(-maxY, maxY)
+        )
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onSizeChanged { containerSize = it }
             .pointerInput(item.id) {
                 detectTapGestures(
                     onTap = { onTap() },
@@ -473,7 +506,7 @@ private fun ViewerZoomableImage(
                             val newScale = (scale * zoom).coerceIn(1f, 5f)
                             if (newScale > 1.05f) {
                                 scale = newScale
-                                offset = Offset(offset.x + pan.x, offset.y + pan.y)
+                                offset = clampOffset(Offset(offset.x + pan.x, offset.y + pan.y), newScale)
                             } else {
                                 scale = 1f
                                 offset = Offset.Zero
@@ -481,23 +514,29 @@ private fun ViewerZoomableImage(
                             event.changes.forEach { it.consume() }
                         } else if (scale > 1.05f) {
                             val pan = event.calculatePan()
-                            offset = Offset(offset.x + pan.x, offset.y + pan.y)
-                            event.changes.forEach { it.consume() }
+                            val nextOffset = clampOffset(Offset(offset.x + pan.x, offset.y + pan.y), scale)
+                            if (nextOffset != offset) {
+                                offset = nextOffset
+                                event.changes.forEach { it.consume() }
+                            }
                         }
                     } while (event.changes.any { it.pressed })
                 }
             },
         contentAlignment = Alignment.Center
     ) {
-        val fullImageRequest = remember(item.uri) {
+        val maxDecodePx = remember(containerSize) {
+            maxOf(containerSize.width, containerSize.height).coerceIn(1440, 2560)
+        }
+        val fullImageRequest = remember(item.uri, item.dateModified, maxDecodePx) {
             ImageRequest.Builder(context)
                 .data(item.uri)
-                .memoryCacheKey("${item.uri}_full")
-                .size(coil.size.Size.ORIGINAL)
+                .memoryCacheKey("${item.uri}_${item.dateModified}_full_$maxDecodePx")
+                .size(maxDecodePx)
                 .precision(coil.size.Precision.INEXACT)
                 .allowHardware(true)
                 .allowRgb565(false)
-                .placeholderMemoryCacheKey("${item.uri}_thumb")
+                .placeholderMemoryCacheKey("${item.uri}_${item.dateModified}_thumb")
                 .crossfade(150)
                 .build()
         }
@@ -520,20 +559,40 @@ private fun ViewerZoomableImage(
 @Composable
 private fun ViewerVideoPlayer(
     item: MediaItem,
+    isActive: Boolean,
+    autoPlay: Boolean,
     onTap: () -> Unit
 ) {
     val context = LocalContext.current
-    val exoPlayer = remember {
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val exoPlayer = remember(item.uri) {
         ExoPlayer.Builder(context).build().apply {
             val mediaItem = Media3Item.fromUri(item.uri)
             setMediaItem(mediaItem)
             prepare()
-            playWhenReady = true
+            playWhenReady = isActive && autoPlay
         }
     }
 
-    DisposableEffect(Unit) {
+    LaunchedEffect(isActive, exoPlayer) {
+        if (isActive && autoPlay) {
+            exoPlayer.playWhenReady = true
+        } else if (!isActive) {
+            exoPlayer.pause()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                event == androidx.lifecycle.Lifecycle.Event.ON_STOP
+            ) {
+                exoPlayer.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             exoPlayer.release()
         }
     }
@@ -541,7 +600,7 @@ private fun ViewerVideoPlayer(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(Unit) {
+            .pointerInput(item.uri) {
                 detectTapGestures(onTap = { onTap() })
             }
     ) {
@@ -549,12 +608,15 @@ private fun ViewerVideoPlayer(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     player = exoPlayer
-                    useController = false
+                    useController = true
                     layoutParams = android.view.ViewGroup.LayoutParams(
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                         android.view.ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 }
+            },
+            update = { view ->
+                view.player = exoPlayer
             },
             modifier = Modifier.fillMaxSize()
         )

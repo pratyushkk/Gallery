@@ -26,12 +26,6 @@ object DateGrouper {
         val calendar = Calendar.getInstance()
         val today = Calendar.getInstance()
         val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
-        val thisWeekStart = Calendar.getInstance().apply {
-            set(Calendar.DAY_OF_WEEK, firstDayOfWeek)
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-        }
 
         val groups = LinkedHashMap<String, MutableList<MediaItem>>()
         val groupDates = HashMap<String, Long>()
@@ -39,18 +33,17 @@ object DateGrouper {
         val monthYearFormat = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
         val dayMonthFormat = SimpleDateFormat("EEEE, MMMM d", Locale.getDefault())
 
-        val dayLabelCache = HashMap<Long, String>()
+        val dayLabelCache = HashMap<Int, String>()
 
         for (item in items) {
             val timestamp = if (item.dateTaken > 0) item.dateTaken else item.dateAdded
-            val dayKey = timestamp / 86_400_000L
+            calendar.timeInMillis = timestamp
+            val dayKey = calendar.get(Calendar.YEAR) * 1000 + calendar.get(Calendar.DAY_OF_YEAR)
 
             val label = dayLabelCache.getOrPut(dayKey) {
-                calendar.timeInMillis = timestamp
                 when {
                     isSameDay(calendar, today) -> "Today"
                     isSameDay(calendar, yesterday) -> "Yesterday"
-                    calendar.after(thisWeekStart) -> dayMonthFormat.format(Date(timestamp))
                     isSameYear(calendar, today) -> dayMonthFormat.format(Date(timestamp))
                     else -> monthYearFormat.format(Date(timestamp))
                 }

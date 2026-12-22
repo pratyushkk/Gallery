@@ -67,6 +67,10 @@ class AppSettings(private val context: Context) {
     val biometricEnabled: Flow<Boolean> = context.dataStore.data.map { prefs ->
         prefs[BIOMETRIC_ENABLED] ?: true
     }
+
+    val lockerPinHash: Flow<String?> = context.dataStore.data.map { prefs ->
+        prefs[LOCKER_PIN_HASH]
+    }
     
     val autoLockTimeout: Flow<Int> = context.dataStore.data.map { prefs ->
         prefs[AUTO_LOCK_TIMEOUT] ?: 30

@@ -10,6 +10,7 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,14 +42,22 @@ fun GalleryDetailsSheet(
     val dateFormatter = remember { SimpleDateFormat("MMMM d, yyyy  h:mm a", Locale.getDefault()) }
     val formattedDate = remember(date) { dateFormatter.format(date) }
 
-    // Calculate MP and size
+    val exifInfo by androidx.compose.runtime.produceState<ExifDetails?>(initialValue = null, item.uri) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            readExifDetails(context, item)
+        }
+    }
+
+    // Calculate MP and size accurately with explicit Locale
     val megapixels = remember(item.width, item.height) {
         if (item.width > 0 && item.height > 0) {
-            String.format("%.0f MP", (item.width.toLong() * item.height.toLong()) / 1_000_000.0)
+            val mp = (item.width.toLong() * item.height.toLong()) / 1_000_000.0
+            if (mp >= 1.0) String.format(Locale.US, "%.1f MP", mp)
+            else String.format(Locale.US, "%.2f MP", mp)
         } else ""
     }
     val fileSizeFormatted = remember(item.size) {
-        String.format("%.1f MB", item.size / (1024.0 * 1024.0))
+        android.text.format.Formatter.formatFileSize(context, item.size)
     }
 
     ModalBottomSheet(
@@ -68,7 +77,7 @@ fun GalleryDetailsSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp)
                 .windowInsetsPadding(WindowInsets.navigationBars)
         ) {
-            // Header: Date & Edit
+            // Header: Date & Details
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -94,15 +103,17 @@ fun GalleryDetailsSheet(
                 style = GalleryTypography.cardSubtitle,
                 color = GalleryColors.TextSecondary
             )
-            Text(
-                text = "/internal storage/${item.relativePath.ifEmpty { "DCIM/Camera" }}",
-                style = GalleryTypography.caption,
-                color = GalleryColors.TextTertiary
-            )
+            if (item.relativePath.isNotEmpty()) {
+                Text(
+                    text = "/internal storage/${item.relativePath}",
+                    style = GalleryTypography.caption,
+                    color = GalleryColors.TextTertiary
+                )
+            }
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Camera / Tech Details Box
+            // Camera / Tech Details Box (populated from real EXIF when available)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = GalleryShapes.card,
@@ -111,23 +122,32 @@ fun GalleryDetailsSheet(
                 Column(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
                 ) {
+                    val cameraTitle = exifInfo?.deviceName?.takeIf { it.isNotBlank() }
+                        ?: if (item.isVideo) "Video" else "Image"
                     Text(
-                        text = "Galaxy Device",
+                        text = cameraTitle,
                         style = GalleryTypography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = GalleryColors.TextPrimary
                     )
                     Spacer(modifier = Modifier.height(4.dp))
+                    val specLine = listOfNotNull(
+                        megapixels.takeIf { it.isNotEmpty() },
+                        if (item.width > 0 && item.height > 0) "${item.width} x ${item.height}" else null,
+                        fileSizeFormatted
+                    ).joinToString("  ")
                     Text(
-                        text = "$megapixels  ${item.width} x ${item.height}  $fileSizeFormatted",
+                        text = specLine,
                         style = GalleryTypography.bodyMedium,
                         color = GalleryColors.TextSecondary
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "f/1.8  1/1200 s  ISO 50",
-                        style = GalleryTypography.caption,
-                        color = GalleryColors.TextTertiary
-                    )
+                    exifInfo?.exposureSummary?.takeIf { it.isNotBlank() }?.let { exposure ->
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = exposure,
+                            style = GalleryTypography.caption,
+                            color = GalleryColors.TextTertiary
+                        )
+                    }
                 }
             }
 
@@ -162,7 +182,7 @@ fun GalleryDetailsSheet(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = item.bucketName.ifEmpty { "Device Gallery" },
+                        text = exifInfo?.coordinatesText ?: item.bucketName.ifEmpty { "Device Gallery" },
                         style = GalleryTypography.bodyMedium,
                         color = GalleryColors.TextPrimary
                     )
@@ -195,5 +215,58 @@ fun GalleryDetailsSheet(
 
             Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+}
+
+private data class ExifDetails(
+    val deviceName: String?,
+    val exposureSummary: String?,
+    val coordinatesText: String?
+)
+
+private fun readExifDetails(context: android.content.Context, item: MediaItem): ExifDetails? {
+    if (!item.isImage) return null
+    return try {
+        context.contentResolver.openInputStream(item.uri)?.use { stream ->
+            val exif = androidx.exifinterface.media.ExifInterface(stream)
+            val make = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MAKE)?.trim()
+            val model = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_MODEL)?.trim()
+            val deviceName = when {
+                !make.isNullOrEmpty() && !model.isNullOrEmpty() ->
+                    if (model.startsWith(make, ignoreCase = true)) model else "$make $model"
+                !model.isNullOrEmpty() -> model
+                !make.isNullOrEmpty() -> make
+                else -> null
+            }
+
+            val fNumber = exif.getAttributeDouble(androidx.exifinterface.media.ExifInterface.TAG_F_NUMBER, -1.0)
+            val exposure = exif.getAttributeDouble(androidx.exifinterface.media.ExifInterface.TAG_EXPOSURE_TIME, -1.0)
+            val iso = exif.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)
+
+            val exposureParts = buildList {
+                if (fNumber > 0.0) add(String.format(Locale.US, "f/%.1f", fNumber))
+                if (exposure > 0.0) {
+                    if (exposure < 1.0) {
+                        add("1/${Math.round(1.0 / exposure)} s")
+                    } else {
+                        add(String.format(Locale.US, "%.1f s", exposure))
+                    }
+                }
+                if (!iso.isNullOrBlank()) add("ISO $iso")
+            }
+
+            val latLong = exif.latLong
+            val coords = if (latLong != null) {
+                String.format(Locale.US, "%.5f, %.5f", latLong[0], latLong[1])
+            } else null
+
+            ExifDetails(
+                deviceName = deviceName,
+                exposureSummary = exposureParts.joinToString("  ").ifEmpty { null },
+                coordinatesText = coords
+            )
+        }
+    } catch (_: Exception) {
+        null
     }
 }

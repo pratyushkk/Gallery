@@ -8,19 +8,32 @@ import androidx.lifecycle.viewModelScope
 import com.gallery.app.core.database.GalleryDatabase
 import com.gallery.app.core.database.entity.LockerItemEntity
 import com.gallery.app.core.security.LockerManager
+import com.gallery.app.core.security.PinHasher
+import com.gallery.app.core.settings.AppSettings
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class LockerViewModel(application: Application) : AndroidViewModel(application) {
     private val database = GalleryDatabase.getInstance(application)
     private val lockerDao = database.lockerDao()
     private val lockerManager = LockerManager(application)
+    private val appSettings = AppSettings(application)
     
     private val _isAuthenticated = MutableStateFlow(false)
     val isAuthenticated: StateFlow<Boolean> = _isAuthenticated.asStateFlow()
+
+    val hasPin: StateFlow<Boolean> = appSettings.lockerPinHash
+        .map { !it.isNullOrEmpty() }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = false
+        )
 
     private val _selectedIds = MutableStateFlow<Set<Long>>(emptySet())
     val selectedIds: StateFlow<Set<Long>> = _selectedIds.asStateFlow()
@@ -28,7 +41,10 @@ class LockerViewModel(application: Application) : AndroidViewModel(application) 
     private val _isSelectionMode = MutableStateFlow(false)
     val isSelectionMode: StateFlow<Boolean> = _isSelectionMode.asStateFlow()
     
-    val lockerItems: StateFlow<List<LockerItemEntity>> = lockerDao.getAllLockerItems()
+    val lockerItems: StateFlow<List<LockerItemEntity>> = _isAuthenticated
+        .flatMapLatest { authenticated ->
+            if (authenticated) lockerDao.getAllLockerItems() else flowOf(emptyList())
+        }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
@@ -38,25 +54,56 @@ class LockerViewModel(application: Application) : AndroidViewModel(application) 
     fun authenticate() {
         _isAuthenticated.value = true
     }
+
+    fun setPin(pin: String, onComplete: () -> Unit = {}) {
+        viewModelScope.launch {
+            val hash = withContext(Dispatchers.Default) { PinHasher.hashPin(pin) }
+            appSettings.setSetting(AppSettings.LOCKER_PIN_HASH, hash)
+            _isAuthenticated.value = true
+            onComplete()
+        }
+    }
+
+    fun verifyPin(pin: String, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val storedHash = appSettings.lockerPinHash.first()
+            val valid = if (storedHash.isNullOrEmpty()) {
+                false
+            } else {
+                withContext(Dispatchers.Default) { PinHasher.verifyPin(pin, storedHash) }
+            }
+            if (valid) {
+                _isAuthenticated.value = true
+            }
+            onResult(valid)
+        }
+    }
     
     fun lock() {
         _isAuthenticated.value = false
         clearSelection()
-        lockerManager.cleanupTempFiles()
+        viewModelScope.launch(Dispatchers.IO) {
+            lockerManager.cleanupTempFiles()
+        }
     }
 
-    fun getDecryptedFile(item: LockerItemEntity): File {
-        return lockerManager.getDecryptedTempFile(item.encryptedFileName)
+    suspend fun getDecryptedFile(item: LockerItemEntity): File? = withContext(Dispatchers.IO) {
+        try {
+            lockerManager.getDecryptedTempFile(item.encryptedFileName)
+        } catch (e: Exception) {
+            android.util.Log.e("LockerViewModel", "Error decrypting locker item ${item.id}", e)
+            null
+        }
     }
 
-    fun restoreLockerItem(item: LockerItemEntity, onComplete: () -> Unit = {}) {
+    fun restoreLockerItem(item: LockerItemEntity, onComplete: (Boolean) -> Unit = {}) {
         viewModelScope.launch(Dispatchers.IO) {
             val restoredUri = lockerManager.restoreToGallery(item)
             if (restoredUri != null) {
                 lockerDao.deleteLockerItem(item)
             }
             withContext(Dispatchers.Main) {
-                onComplete()
+                onComplete(restoredUri != null)
             }
         }
     }
@@ -64,7 +111,7 @@ class LockerViewModel(application: Application) : AndroidViewModel(application) 
     fun deleteLockerItem(item: LockerItemEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             lockerManager.deleteEncryptedFile(item.encryptedFileName)
-            item.encryptedThumbnailName?.let { lockerManager.deleteEncryptedFile(it) }
+            item.encryptedThumbnailName?.let { lockerManager.deleteThumbnailFile(it) }
             lockerDao.deleteLockerItem(item)
         }
     }
@@ -114,7 +161,7 @@ class LockerViewModel(application: Application) : AndroidViewModel(application) 
             val items = lockerItems.value.filter { it.id in _selectedIds.value }
             items.forEach { item ->
                 lockerManager.deleteEncryptedFile(item.encryptedFileName)
-                item.encryptedThumbnailName?.let { lockerManager.deleteEncryptedFile(it) }
+                item.encryptedThumbnailName?.let { lockerManager.deleteThumbnailFile(it) }
                 lockerDao.deleteLockerItem(item)
             }
             clearSelection()

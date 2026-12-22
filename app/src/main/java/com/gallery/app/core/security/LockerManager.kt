@@ -54,45 +54,74 @@ class LockerManager(private val context: Context) {
         return keyGenerator.generateKey()
     }
     
+    private fun resolveSafeFile(dir: File, fileName: String): File {
+        val baseName = File(fileName).name
+        require(baseName.isNotEmpty() && baseName != "." && baseName != "..") {
+            "Invalid file name"
+        }
+        val target = File(dir, baseName).canonicalFile
+        val canonicalDir = dir.canonicalFile
+        require(target.parentFile == canonicalDir) {
+            "Resolved path escapes target directory"
+        }
+        return target
+    }
+
     fun encryptFile(inputStream: InputStream, outputFileName: String): String {
         val key = getOrCreateKey()
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
         val iv = cipher.iv
-        
-        val outputFile = File(lockerDir, outputFileName)
-        FileOutputStream(outputFile).use { fos ->
-            // Write IV first
-            fos.write(iv)
-            
-            val buffer = ByteArray(8192)
-            var bytesRead: Int
-            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                val encrypted = cipher.update(buffer, 0, bytesRead)
-                if (encrypted != null) fos.write(encrypted)
+
+        val outputFile = resolveSafeFile(lockerDir, outputFileName)
+        val tempFile = File(lockerDir, "${outputFile.name}.tmp")
+        try {
+            inputStream.use { input ->
+                FileOutputStream(tempFile).use { fos ->
+                    // Write IV first
+                    fos.write(iv)
+
+                    val buffer = ByteArray(8192)
+                    var bytesRead: Int
+                    while (input.read(buffer).also { bytesRead = it } != -1) {
+                        val encrypted = cipher.update(buffer, 0, bytesRead)
+                        if (encrypted != null) fos.write(encrypted)
+                    }
+                    val finalBlock = cipher.doFinal()
+                    if (finalBlock != null) fos.write(finalBlock)
+                    fos.flush()
+                }
             }
-            val finalBlock = cipher.doFinal()
-            if (finalBlock != null) fos.write(finalBlock)
+            if (outputFile.exists()) {
+                outputFile.delete()
+            }
+            if (!tempFile.renameTo(outputFile)) {
+                tempFile.copyTo(outputFile, overwrite = true)
+                tempFile.delete()
+            }
+            return outputFile.absolutePath
+        } catch (e: Exception) {
+            tempFile.delete()
+            throw e
         }
-        inputStream.close()
-        return outputFile.absolutePath
     }
-    
+
     fun decryptFile(encryptedFileName: String, outputStream: OutputStream) {
         val key = getOrCreateKey()
-        val inputFile = File(lockerDir, encryptedFileName)
-        
+        val inputFile = resolveSafeFile(lockerDir, encryptedFileName)
+
         FileInputStream(inputFile).use { fis ->
+            val dis = DataInputStream(fis)
             val iv = ByteArray(IV_SIZE)
-            fis.read(iv)
-            
+            dis.readFully(iv)
+
             val spec = GCMParameterSpec(GCM_TAG_LENGTH, iv)
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, spec)
-            
+
             val buffer = ByteArray(8192)
             var bytesRead: Int
-            while (fis.read(buffer).also { bytesRead = it } != -1) {
+            while (dis.read(buffer).also { bytesRead = it } != -1) {
                 val decrypted = cipher.update(buffer, 0, bytesRead)
                 if (decrypted != null) outputStream.write(decrypted)
             }
@@ -100,23 +129,48 @@ class LockerManager(private val context: Context) {
             if (finalBlock != null) outputStream.write(finalBlock)
         }
         outputStream.flush()
-        outputStream.close()
     }
-    
+
     fun deleteEncryptedFile(encryptedFileName: String): Boolean {
-        val file = File(lockerDir, encryptedFileName)
+        val file = try {
+            resolveSafeFile(lockerDir, encryptedFileName)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
         return file.delete()
     }
-    
+
+    fun deleteThumbnailFile(thumbnailFileName: String): Boolean {
+        val file = try {
+            resolveSafeFile(thumbnailDir, thumbnailFileName)
+        } catch (_: IllegalArgumentException) {
+            return false
+        }
+        return file.delete()
+    }
+
     fun getDecryptedTempFile(encryptedFileName: String): File {
         val tempDir = File(context.cacheDir, "locker_temp").also { it.mkdirs() }
-        val safeName = encryptedFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeName = File(encryptedFileName).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val tempFile = File(tempDir, "dec_$safeName")
         if (tempFile.exists() && tempFile.length() > 0) {
             return tempFile
         }
-        decryptFile(encryptedFileName, FileOutputStream(tempFile))
-        return tempFile
+        val partFile = File(tempDir, "dec_$safeName.part")
+        try {
+            FileOutputStream(partFile).use { fos ->
+                decryptFile(encryptedFileName, fos)
+            }
+            if (!partFile.renameTo(tempFile)) {
+                partFile.copyTo(tempFile, overwrite = true)
+                partFile.delete()
+            }
+            return tempFile
+        } catch (e: Exception) {
+            partFile.delete()
+            tempFile.delete()
+            throw e
+        }
     }
 
     fun restoreToGallery(item: com.gallery.app.core.database.entity.LockerItemEntity): android.net.Uri? {
@@ -138,7 +192,9 @@ class LockerManager(private val context: Context) {
         }
         val newUri = context.contentResolver.insert(tableUri, contentValues) ?: return null
         try {
-            context.contentResolver.openOutputStream(newUri)?.use { os ->
+            val outputStream = context.contentResolver.openOutputStream(newUri)
+                ?: throw IOException("Unable to open output stream for $newUri")
+            outputStream.use { os ->
                 decryptFile(item.encryptedFileName, os)
             }
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
@@ -147,14 +203,15 @@ class LockerManager(private val context: Context) {
                 context.contentResolver.update(newUri, contentValues, null, null)
             }
             deleteEncryptedFile(item.encryptedFileName)
-            item.encryptedThumbnailName?.let { deleteEncryptedFile(it) }
+            item.encryptedThumbnailName?.let { deleteThumbnailFile(it) }
             return newUri
         } catch (e: Exception) {
             android.util.Log.e("LockerManager", "Error restoring file", e)
+            runCatching { context.contentResolver.delete(newUri, null, null) }
             return null
         }
     }
-    
+
     fun cleanupTempFiles() {
         val tempDir = File(context.cacheDir, "locker_temp")
         tempDir.deleteRecursively()

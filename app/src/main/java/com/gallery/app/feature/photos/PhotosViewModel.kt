@@ -51,6 +51,7 @@ class PhotosViewModel(application: Application) : AndroidViewModel(application) 
     private val _gridDensity = MutableStateFlow(GridDensity.NORMAL)
     val gridDensity: StateFlow<GridDensity> = _gridDensity.asStateFlow()
     
+    @Volatile
     private var allMedia: List<MediaItem> = emptyList()
 
     init {
@@ -172,7 +173,8 @@ class PhotosViewModel(application: Application) : AndroidViewModel(application) 
 
     fun deleteSelected() {
         viewModelScope.launch {
-            val itemsToDelete = _selectedIds.value.mapNotNull { id -> allMedia.find { it.id == id } }
+            val snapshot = allMedia
+            val itemsToDelete = _selectedIds.value.mapNotNull { id -> snapshot.find { it.id == id } }
             if (itemsToDelete.isEmpty()) return@launch
 
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
@@ -184,6 +186,7 @@ class PhotosViewModel(application: Application) : AndroidViewModel(application) 
                     clearSelection()
                 }
             } else {
+                var emittedIntent = false
                 itemsToDelete.forEach { item ->
                     try {
                         mediaRepository.deleteMedia(item)
@@ -191,27 +194,31 @@ class PhotosViewModel(application: Application) : AndroidViewModel(application) 
                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                             val recoverableSecurityException = e as? android.app.RecoverableSecurityException
                             recoverableSecurityException?.userAction?.actionIntent?.intentSender?.let {
+                                emittedIntent = true
                                 _deleteIntentSender.emit(it)
                             }
                         }
                     }
                 }
-                clearSelection()
+                if (!emittedIntent) {
+                    clearSelection()
+                }
             }
         }
     }
 
     fun moveSelectedToLocker(onComplete: (Int) -> Unit = {}) {
         viewModelScope.launch(Dispatchers.IO) {
-            val itemsToLock = _selectedIds.value.mapNotNull { id -> allMedia.find { it.id == id } }
+            val snapshot = allMedia
+            val itemsToLock = _selectedIds.value.mapNotNull { id -> snapshot.find { it.id == id } }
             if (itemsToLock.isEmpty()) return@launch
 
-            var count = 0
+            val lockedItems = mutableListOf<MediaItem>()
             val context = getApplication<Application>()
             for (item in itemsToLock) {
+                val encryptedName = "enc_${System.currentTimeMillis()}_${item.id}.bin"
                 try {
                     val inputStream = context.contentResolver.openInputStream(item.uri) ?: continue
-                    val encryptedName = "enc_${System.currentTimeMillis()}_${item.id}.bin"
                     lockerManager.encryptFile(inputStream, encryptedName)
                     
                     val lockerEntity = LockerItemEntity(
@@ -227,31 +234,34 @@ class PhotosViewModel(application: Application) : AndroidViewModel(application) 
                         displayName = item.displayName
                     )
                     database.lockerDao().insertLockerItem(lockerEntity)
-                    count++
+                    lockedItems.add(item)
                 } catch (e: Exception) {
+                    lockerManager.deleteEncryptedFile(encryptedName)
                     android.util.Log.e("PhotosViewModel", "Error encrypting to locker", e)
                 }
             }
 
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                val intentSender = mediaRepository.createDeleteRequest(itemsToLock)
-                if (intentSender != null) {
-                    _deleteIntentSender.emit(intentSender)
+            if (lockedItems.isNotEmpty()) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    val intentSender = mediaRepository.createDeleteRequest(lockedItems)
+                    if (intentSender != null) {
+                        _deleteIntentSender.emit(intentSender)
+                    } else {
+                        lockedItems.forEach { mediaRepository.deleteMedia(it) }
+                        clearSelection()
+                    }
                 } else {
-                    itemsToLock.forEach { mediaRepository.deleteMedia(it) }
+                    lockedItems.forEach { item ->
+                        try {
+                            mediaRepository.deleteMedia(item)
+                        } catch (_: Exception) {}
+                    }
                     clearSelection()
                 }
-            } else {
-                itemsToLock.forEach { item ->
-                    try {
-                        mediaRepository.deleteMedia(item)
-                    } catch (_: Exception) {}
-                }
-                clearSelection()
             }
 
             withContext(Dispatchers.Main) {
-                onComplete(count)
+                onComplete(lockedItems.size)
             }
         }
     }

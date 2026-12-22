@@ -25,6 +25,7 @@ class GalleryApplication : Application(), ImageLoaderFactory {
                     .build()
             }
             .components {
+                add(com.gallery.app.core.media.MediaStoreThumbnailFetcher.Factory(this@GalleryApplication))
                 add(coil.decode.VideoFrameDecoder.Factory())
             }
             .allowHardware(true)

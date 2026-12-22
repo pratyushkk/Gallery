@@ -42,11 +42,11 @@ class AlbumsViewModel(application: Application) : AndroidViewModel(application) 
 
     val uiState: StateFlow<AlbumsUiState> = combine(
         combine(
-            flow { emit(mediaRepository.getAllMedia()) },
+            mediaRepository.observeAllMedia(),
             albumDao.getAllAlbums(),
-            favoriteDao.getFavoriteCount()
-        ) { allMedia, userAlbumEntities, favCount ->
-            Triple(allMedia, userAlbumEntities, favCount)
+            favoriteDao.getAllFavoriteIds()
+        ) { allMedia, userAlbumEntities, favIds ->
+            Triple(allMedia, userAlbumEntities, favIds.toSet())
         },
         combine(
             lockerDao.getLockerItemCount(),
@@ -55,14 +55,14 @@ class AlbumsViewModel(application: Application) : AndroidViewModel(application) 
         ) { lockerCount, binCount, sort ->
             Triple(lockerCount, binCount, sort)
         }
-    ) { (allMedia, userAlbumEntities, favCount), (lockerCount, binCount, sort) ->
-        val bucketGroups = allMedia.groupBy { it.bucketId }
-
+    ) { (allMedia, userAlbumEntities, favIdSet), (lockerCount, binCount, sort) ->
         val systemAlbums = mutableListOf<Album>()
+        val categorizedIds = HashSet<Long>()
 
         // Camera
         val cameraItems = allMedia.filter { it.isCamera }
         if (cameraItems.isNotEmpty()) {
+            cameraItems.forEach { categorizedIds.add(it.id) }
             systemAlbums.add(
                 Album(
                     id = "camera",
@@ -77,6 +77,7 @@ class AlbumsViewModel(application: Application) : AndroidViewModel(application) 
         // Screenshots
         val screenshots = allMedia.filter { it.isScreenshot }
         if (screenshots.isNotEmpty()) {
+            screenshots.forEach { categorizedIds.add(it.id) }
             systemAlbums.add(
                 Album(
                     id = "screenshots",
@@ -91,6 +92,7 @@ class AlbumsViewModel(application: Application) : AndroidViewModel(application) 
         // Downloads
         val downloads = allMedia.filter { it.isDownload }
         if (downloads.isNotEmpty()) {
+            downloads.forEach { categorizedIds.add(it.id) }
             systemAlbums.add(
                 Album(
                     id = "downloads",
@@ -103,13 +105,14 @@ class AlbumsViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         // Favorites
-        if (favCount > 0) {
+        val favoriteItems = allMedia.filter { it.id in favIdSet }
+        if (favoriteItems.isNotEmpty()) {
             systemAlbums.add(
                 Album(
                     id = "favorites",
                     name = "Favorites",
-                    coverUri = null,
-                    mediaCount = favCount,
+                    coverUri = favoriteItems.firstOrNull()?.uri,
+                    mediaCount = favoriteItems.size,
                     isSystem = true
                 )
             )
@@ -129,31 +132,32 @@ class AlbumsViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
-        // Other bucket albums not already shown
-        val shownBuckets = mutableSetOf<Long>()
-        for (item in cameraItems + screenshots + downloads) {
-            shownBuckets.add(item.bucketId)
-        }
-        bucketGroups.filter { it.key !in shownBuckets }.forEach { (bucketId, items) ->
-            systemAlbums.add(
-                Album(
-                    id = "bucket_$bucketId",
-                    name = items.first().bucketName.ifEmpty { "Unknown" },
-                    coverUri = items.firstOrNull()?.uri,
-                    mediaCount = items.size,
-                    isSystem = true
+        // Other bucket albums containing uncategorized media
+        allMedia
+            .filter { it.id !in categorizedIds }
+            .groupBy { it.bucketId }
+            .forEach { (bucketId, items) ->
+                systemAlbums.add(
+                    Album(
+                        id = "bucket_$bucketId",
+                        name = items.first().bucketName.ifEmpty { "Unknown" },
+                        coverUri = items.firstOrNull()?.uri,
+                        mediaCount = items.size,
+                        isSystem = true
+                    )
                 )
-            )
-        }
+            }
 
+        val mediaById = allMedia.associateBy { it.id }
         val userAlbums = userAlbumEntities.map { entity ->
+            val albumMediaIds = albumDao.getMediaIdsForAlbum(entity.id).first()
+            val coverUri = entity.coverMediaId?.let { mediaById[it]?.uri }
+                ?: albumMediaIds.firstOrNull()?.let { mediaById[it]?.uri }
             Album(
                 id = "user_${entity.id}",
                 name = entity.name,
-                coverUri = entity.coverMediaId?.let {
-                    allMedia.find { m -> m.id == it }?.uri
-                },
-                mediaCount = 0,
+                coverUri = coverUri,
+                mediaCount = albumMediaIds.size,
                 isUserCreated = true,
                 dbId = entity.id
             )

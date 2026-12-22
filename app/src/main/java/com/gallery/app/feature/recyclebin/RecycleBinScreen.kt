@@ -131,8 +131,17 @@ fun RecycleBinScreen(
                 .padding(innerPadding)
         ) {
             // Supporting Banner Text (Matching Screen 12)
+            val context = LocalContext.current
+            val retentionPeriod by remember(context) {
+                com.gallery.app.core.settings.AppSettings(context).retentionPeriod
+            }.collectAsState(initial = com.gallery.app.core.settings.RetentionPeriod.DAYS_30)
+            val retentionText = if (retentionPeriod == com.gallery.app.core.settings.RetentionPeriod.NEVER) {
+                "Items in the Recycle Bin will be kept until you delete them permanently."
+            } else {
+                "Items in the Recycle Bin will be permanently deleted after ${retentionPeriod.days} days."
+            }
             Text(
-                text = "Items in the Recycle Bin will be permanently deleted after 30 days.",
+                text = retentionText,
                 style = GalleryTypography.bodyMedium,
                 color = GalleryColors.TextSecondary,
                 modifier = Modifier.padding(

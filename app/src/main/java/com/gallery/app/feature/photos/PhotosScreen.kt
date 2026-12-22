@@ -232,15 +232,26 @@ fun PhotosScreen(
                             state.dateGroups.flatMap { it.items }.filter { it.id in selectedIds }
                         } ?: emptyList()
                         if (selectedItems.isNotEmpty()) {
+                            val hasImages = selectedItems.any { it.isImage }
+                            val hasVideos = selectedItems.any { it.isVideo }
+                            val shareMimeType = when {
+                                hasImages && hasVideos -> "*/*"
+                                hasVideos -> "video/*"
+                                else -> "image/*"
+                            }
                             val shareIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-                                type = "image/*"
+                                type = shareMimeType
                                 putParcelableArrayListExtra(
                                     Intent.EXTRA_STREAM,
                                     ArrayList(selectedItems.map { it.uri })
                                 )
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
-                            context.startActivity(Intent.createChooser(shareIntent, "Share"))
+                            runCatching {
+                                context.startActivity(Intent.createChooser(shareIntent, "Share"))
+                            }.onFailure {
+                                Toast.makeText(context, "No app available to share", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     },
                     onMove = { /* Move to album */ },
@@ -300,11 +311,15 @@ fun PhotosScreen(
                                     for (i in prefetchStart until prefetchEnd) {
                                         val req = coil.request.ImageRequest.Builder(context)
                                             .data(allItems[i].uri)
-                                            .memoryCacheKey("${allItems[i].uri}_thumb")
+                                            .memoryCacheKey("${allItems[i].uri}_${allItems[i].dateModified}_thumb")
                                             .size(500)
                                             .precision(coil.size.Precision.INEXACT)
                                             .allowHardware(true)
                                             .allowRgb565(false)
+                                            .setParameter(
+                                                com.gallery.app.core.media.MediaStoreThumbnailFetcher.Factory.PARAM_IS_THUMBNAIL,
+                                                true
+                                            )
                                             .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
                                             .diskCachePolicy(coil.request.CachePolicy.ENABLED)
                                             .build()

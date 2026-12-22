@@ -48,7 +48,9 @@ fun LockerScreen(
     isDarkTheme: Boolean = true
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val isAuthenticated by viewModel.isAuthenticated.collectAsState()
+    val hasPin by viewModel.hasPin.collectAsState()
     val lockerItems by viewModel.lockerItems.collectAsState()
     val selectedIds by viewModel.selectedIds.collectAsState()
     val isSelectionMode by viewModel.isSelectionMode.collectAsState()
@@ -56,6 +58,33 @@ fun LockerScreen(
     val biometricHelper = remember { BiometricHelper(context) }
     var showPinDialog by remember { mutableStateOf(false) }
     var previewItem by remember { mutableStateOf<LockerItemEntity?>(null) }
+
+    // Prevent screenshots and recents thumbnails while Locker is visible
+    DisposableEffect(context) {
+        val window = (context as? FragmentActivity)?.window
+        val hadSecureFlag = window != null &&
+            (window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_SECURE) != 0
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            if (!hadSecureFlag) {
+                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
+
+    // Auto-lock and wipe decrypted temp files whenever app goes to background
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                previewItem = null
+                viewModel.lock()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     fun triggerAuth() {
         val activity = context as? FragmentActivity
@@ -67,7 +96,13 @@ fun LockerScreen(
                 onFailed = { Toast.makeText(context, "Authentication failed", Toast.LENGTH_SHORT).show() }
             )
         } else {
-            viewModel.authenticate()
+            Toast.makeText(
+                context,
+                if (hasPin) "Biometrics unavailable. Please use your PIN."
+                else "Set up device lock or create a Locker PIN to continue.",
+                Toast.LENGTH_SHORT
+            ).show()
+            showPinDialog = true
         }
     }
 
@@ -284,7 +319,9 @@ fun LockerScreen(
                 ) {
                     items(items = lockerItems, key = { it.id }) { item ->
                         val isSelected = item.id in selectedIds
-                        val decryptedFile = remember(item.id) { viewModel.getDecryptedFile(item) }
+                        val decryptedFile by produceState<java.io.File?>(initialValue = null, item.id) {
+                            value = viewModel.getDecryptedFile(item)
+                        }
 
                         Box(
                             modifier = Modifier
@@ -307,19 +344,29 @@ fun LockerScreen(
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
-                                    .data(decryptedFile)
-                                    .size(500)
-                                    .precision(coil.size.Precision.INEXACT)
-                                    .allowHardware(true)
-                                    .allowRgb565(false)
-                                    .crossfade(100)
-                                    .build(),
-                                contentDescription = item.displayName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
+                            if (decryptedFile != null) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(decryptedFile)
+                                        .size(500)
+                                        .precision(coil.size.Precision.INEXACT)
+                                        .memoryCachePolicy(coil.request.CachePolicy.DISABLED)
+                                        .diskCachePolicy(coil.request.CachePolicy.DISABLED)
+                                        .allowHardware(true)
+                                        .allowRgb565(false)
+                                        .crossfade(100)
+                                        .build(),
+                                    contentDescription = item.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                CircularProgressIndicator(
+                                    color = GalleryColors.Primary,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
 
                             if (isSelected) {
                                 Box(
@@ -369,7 +416,9 @@ fun LockerScreen(
 
     // Preview Dialog
     previewItem?.let { item ->
-        val decryptedFile = remember(item.id) { viewModel.getDecryptedFile(item) }
+        val decryptedFile by produceState<java.io.File?>(initialValue = null, item.id) {
+            value = viewModel.getDecryptedFile(item)
+        }
         AlertDialog(
             onDismissRequest = { previewItem = null },
             containerColor = Color(0xFF222328),
@@ -393,14 +442,25 @@ fun LockerScreen(
                             .background(Color.Black),
                         contentAlignment = Alignment.Center
                     ) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(context)
-                                .data(decryptedFile)
-                                .build(),
-                            contentDescription = item.displayName,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        if (decryptedFile != null) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(decryptedFile)
+                                    .size(1600)
+                                    .precision(coil.size.Precision.INEXACT)
+                                    .memoryCachePolicy(coil.request.CachePolicy.DISABLED)
+                                    .diskCachePolicy(coil.request.CachePolicy.DISABLED)
+                                    .build(),
+                                contentDescription = item.displayName,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                color = GalleryColors.Primary,
+                                strokeWidth = 2.dp
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
@@ -427,8 +487,9 @@ fun LockerScreen(
                     onClick = {
                         val toRestore = item
                         previewItem = null
-                        viewModel.restoreLockerItem(toRestore) {
-                            Toast.makeText(context, "Restored to Gallery", Toast.LENGTH_SHORT).show()
+                        viewModel.restoreLockerItem(toRestore) { success ->
+                            val msg = if (success) "Restored to Gallery" else "Failed to restore item"
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = GalleryColors.Primary),
@@ -456,31 +517,118 @@ fun LockerScreen(
 
     if (showPinDialog) {
         var pin by remember { mutableStateOf("") }
+        var confirmPin by remember { mutableStateOf("") }
+        var pinError by remember { mutableStateOf<String?>(null) }
+        var isVerifying by remember { mutableStateOf(false) }
+
         AlertDialog(
-            onDismissRequest = { showPinDialog = false },
-            title = { Text("Enter PIN", style = GalleryTypography.sectionHeader) },
-            text = {
-                OutlinedTextField(
-                    value = pin,
-                    onValueChange = { if (it.length <= 6) pin = it },
-                    singleLine = true,
-                    placeholder = { Text("6-digit PIN") },
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
+            onDismissRequest = { if (!isVerifying) showPinDialog = false },
+            title = {
+                Text(
+                    text = if (hasPin) "Enter PIN" else "Create Locker PIN",
+                    style = GalleryTypography.sectionHeader
                 )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (!hasPin) {
+                        Text(
+                            text = "Set a 6-digit PIN to protect your Locker when biometrics aren't used.",
+                            style = GalleryTypography.bodyMedium,
+                            color = GalleryColors.TextSecondary
+                        )
+                    }
+                    OutlinedTextField(
+                        value = pin,
+                        onValueChange = { input ->
+                            val digits = input.filter { it.isDigit() }
+                            if (digits.length <= 6) {
+                                pin = digits
+                                pinError = null
+                            }
+                        },
+                        singleLine = true,
+                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword
+                        ),
+                        placeholder = { Text("6-digit PIN") },
+                        isError = pinError != null,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!hasPin) {
+                        OutlinedTextField(
+                            value = confirmPin,
+                            onValueChange = { input ->
+                                val digits = input.filter { it.isDigit() }
+                                if (digits.length <= 6) {
+                                    confirmPin = digits
+                                    pinError = null
+                                }
+                            },
+                            singleLine = true,
+                            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword
+                            ),
+                            placeholder = { Text("Confirm 6-digit PIN") },
+                            isError = pinError != null,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    pinError?.let { msg ->
+                        Text(
+                            text = msg,
+                            style = GalleryTypography.caption,
+                            color = GalleryColors.DestructiveRed
+                        )
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
+                    enabled = !isVerifying,
                     onClick = {
-                        viewModel.authenticate()
-                        showPinDialog = false
+                        if (!hasPin) {
+                            when {
+                                pin.length != 6 -> pinError = "PIN must be 6 digits"
+                                pin != confirmPin -> pinError = "PINs do not match"
+                                else -> {
+                                    isVerifying = true
+                                    viewModel.setPin(pin) {
+                                        isVerifying = false
+                                        showPinDialog = false
+                                    }
+                                }
+                            }
+                        } else {
+                            if (pin.length != 6) {
+                                pinError = "Enter your 6-digit PIN"
+                            } else {
+                                isVerifying = true
+                                viewModel.verifyPin(pin) { valid ->
+                                    isVerifying = false
+                                    if (valid) {
+                                        showPinDialog = false
+                                    } else {
+                                        pin = ""
+                                        pinError = "Incorrect PIN"
+                                    }
+                                }
+                            }
+                        }
                     }
                 ) {
-                    Text("Unlock", color = GalleryColors.Primary)
+                    Text(if (hasPin) "Unlock" else "Save & Unlock", color = GalleryColors.Primary)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showPinDialog = false }) {
+                TextButton(
+                    enabled = !isVerifying,
+                    onClick = { showPinDialog = false }
+                ) {
                     Text("Cancel", color = GalleryColors.TextSecondary)
                 }
             },

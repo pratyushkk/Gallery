@@ -48,7 +48,7 @@ fun GalleryApp() {
         ThemeMode.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
     }
 
-    GalleryTheme {
+    GalleryTheme(darkTheme = isDarkTheme) {
         PermissionHandler {
             val navController = rememberNavController()
             val navBackStackEntry by navController.currentBackStackEntryAsState()

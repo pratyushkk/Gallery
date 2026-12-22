@@ -35,14 +35,8 @@ fun SearchScreen(
     val query by viewModel.query.collectAsState()
     val results by viewModel.results.collectAsState()
     val isSearching by viewModel.isSearching.collectAsState()
+    val recentSearches by viewModel.recentSearches.collectAsState()
     val keyboardController = LocalSoftwareKeyboardController.current
-
-    val recentSearches = listOf(
-        "Travel",
-        "Screenshots",
-        "Beach",
-        "Birthday"
-    )
 
     Column(
         modifier = Modifier
@@ -167,24 +161,26 @@ fun SearchScreen(
                     }
                 }
 
-                item {
-                    Spacer(modifier = Modifier.height(24.dp))
-                    GallerySectionHeader(
-                        title = "Recent searches",
-                        actionText = "Clear all",
-                        onActionClick = { /* Clear search history */ }
-                    )
-                }
+                if (recentSearches.isNotEmpty()) {
+                    item {
+                        Spacer(modifier = Modifier.height(24.dp))
+                        GallerySectionHeader(
+                            title = "Recent searches",
+                            actionText = "Clear all",
+                            onActionClick = { viewModel.clearHistory() }
+                        )
+                    }
 
-                // Recent searches list rows matching Screen 3
-                items(recentSearches) { term ->
-                    RecentSearchRow(
-                        query = term,
-                        onClick = {
-                            viewModel.updateQuery(term)
-                            viewModel.search()
-                        }
-                    )
+                    // Recent searches list rows matching Screen 3
+                    items(recentSearches) { term ->
+                        RecentSearchRow(
+                            query = term,
+                            onClick = {
+                                viewModel.updateQuery(term)
+                                viewModel.search()
+                            }
+                        )
+                    }
                 }
             }
         } else if (isSearching) {

@@ -44,6 +44,17 @@ fun SettingsScreen(
     var showThemeDialog by remember { mutableStateOf(false) }
     var showRetentionDialog by remember { mutableStateOf(false) }
     var showGalleryOptionsDialog by remember { mutableStateOf(false) }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+
+    val versionName = remember(context) {
+        try {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
+        } catch (_: Exception) {
+            "1.0.0"
+        }
+    }
 
     Scaffold(
         containerColor = GalleryColors.Background,
@@ -82,7 +93,7 @@ fun SettingsScreen(
             // 1. Appearance (Screen 13)
             GallerySettingsRow(
                 title = "Appearance",
-                subtitle = "Dark mode, theme, layout",
+                subtitle = "Theme: ${themeMode.name.lowercase().replaceFirstChar { it.uppercase() }}",
                 icon = Icons.Outlined.DarkMode,
                 iconBackgroundColor = Color(0xFF5E5CE6),
                 onClick = { showThemeDialog = true }
@@ -112,7 +123,7 @@ fun SettingsScreen(
             // 3. Locker (Screen 13)
             GallerySettingsRow(
                 title = "Locker",
-                subtitle = "Security, auto-lock",
+                subtitle = "Biometric unlock",
                 icon = Icons.Outlined.Lock,
                 iconBackgroundColor = Color(0xFF0A84FF),
                 onClick = {
@@ -143,9 +154,14 @@ fun SettingsScreen(
             )
 
             // 4. Recycle Bin (Screen 13)
+            val retentionSubtitle = if (retentionPeriod == RetentionPeriod.NEVER) {
+                "Retention period (Never)"
+            } else {
+                "Retention period (${retentionPeriod.days} days)"
+            }
             GallerySettingsRow(
                 title = "Recycle Bin",
-                subtitle = "Retention period (${retentionPeriod.days} days)",
+                subtitle = retentionSubtitle,
                 icon = Icons.Outlined.Delete,
                 iconBackgroundColor = Color(0xFF636366),
                 onClick = { showRetentionDialog = true }
@@ -163,7 +179,7 @@ fun SettingsScreen(
                 subtitle = "Permissions, metadata",
                 icon = Icons.Outlined.Security,
                 iconBackgroundColor = Color(0xFF30D158),
-                onClick = { /* Privacy details */ }
+                onClick = { showPrivacyDialog = true }
             )
 
             HorizontalDivider(
@@ -175,10 +191,10 @@ fun SettingsScreen(
             // 6. About (Screen 13)
             GallerySettingsRow(
                 title = "About",
-                subtitle = "Version 1.0.0, licenses",
+                subtitle = "Version $versionName, licenses",
                 icon = Icons.Outlined.Info,
                 iconBackgroundColor = Color(0xFF8E8E93),
-                onClick = { /* About dialog */ }
+                onClick = { showAboutDialog = true }
             )
         }
     }
@@ -193,7 +209,13 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 12.dp),
+                                .clickable {
+                                    scope.launch {
+                                        settings.setSetting(AppSettings.THEME_MODE, mode.name)
+                                        showThemeDialog = false
+                                    }
+                                }
+                                .padding(vertical = 8.dp),
                             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
                         ) {
                             RadioButton(
@@ -222,15 +244,18 @@ fun SettingsScreen(
             title = { Text("Recycle Bin Retention", style = GalleryTypography.sectionHeader) },
             text = {
                 Column {
-                    listOf(
-                        RetentionPeriod.DAYS_7,
-                        RetentionPeriod.DAYS_30,
-                        RetentionPeriod.DAYS_60
-                    ).forEach { period ->
+                    RetentionPeriod.entries.forEach { period ->
+                        val label = if (period == RetentionPeriod.NEVER) "Never" else "${period.days} days"
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 12.dp),
+                                .clickable {
+                                    scope.launch {
+                                        settings.setSetting(AppSettings.RETENTION_PERIOD, period.name)
+                                        showRetentionDialog = false
+                                    }
+                                }
+                                .padding(vertical = 8.dp),
                             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
                         ) {
                             RadioButton(
@@ -243,12 +268,52 @@ fun SettingsScreen(
                                 }
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("${period.days} days")
+                            Text(label)
                         }
                     }
                 }
             },
             confirmButton = {},
+            containerColor = GalleryColors.SurfaceContainerHigh
+        )
+    }
+
+    if (showPrivacyDialog) {
+        AlertDialog(
+            onDismissRequest = { showPrivacyDialog = false },
+            title = { Text("Privacy", style = GalleryTypography.sectionHeader, color = GalleryColors.TextPrimary) },
+            text = {
+                Text(
+                    "All media stays strictly on your device. Locker files are encrypted locally with AES-256 GCM via AndroidKeyStore and blocked from screenshots and recents previews.",
+                    style = GalleryTypography.bodyMedium,
+                    color = GalleryColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showPrivacyDialog = false }) {
+                    Text("Close", color = GalleryColors.Primary)
+                }
+            },
+            containerColor = GalleryColors.SurfaceContainerHigh
+        )
+    }
+
+    if (showAboutDialog) {
+        AlertDialog(
+            onDismissRequest = { showAboutDialog = false },
+            title = { Text("Gallery", style = GalleryTypography.sectionHeader, color = GalleryColors.TextPrimary) },
+            text = {
+                Text(
+                    "Version $versionName\n\nNative Android Gallery built with Jetpack Compose, Material 3, Room, Coil, and Media3.\n\nLicensed under Apache License 2.0.",
+                    style = GalleryTypography.bodyMedium,
+                    color = GalleryColors.TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { showAboutDialog = false }) {
+                    Text("OK", color = GalleryColors.Primary)
+                }
+            },
             containerColor = GalleryColors.SurfaceContainerHigh
         )
     }

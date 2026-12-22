@@ -31,10 +31,13 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
     private val _isFavorite = MutableStateFlow(false)
     val isFavorite: StateFlow<Boolean> = _isFavorite.asStateFlow()
     
+    private val appSettings = com.gallery.app.core.settings.AppSettings(application)
+    
     fun loadMedia(mediaId: Long) {
         viewModelScope.launch {
             try {
-                val allMedia = mediaRepository.getAllMedia()
+                val sortOrder = appSettings.sortOrderFlow.first()
+                val allMedia = mediaRepository.getAllMedia(sortOrder)
                 val item = allMedia.find { it.id == mediaId }
                 if (item != null) {
                     _currentItem.value = item
@@ -100,9 +103,9 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun moveToLocker(item: MediaItem, onComplete: () -> Unit = {}) {
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val encryptedName = "enc_${System.currentTimeMillis()}_${item.id}.bin"
             try {
                 val inputStream = getApplication<Application>().contentResolver.openInputStream(item.uri) ?: return@launch
-                val encryptedName = "enc_${System.currentTimeMillis()}_${item.id}.bin"
                 lockerManager.encryptFile(inputStream, encryptedName)
 
                 val lockerEntity = com.gallery.app.core.database.entity.LockerItemEntity(
@@ -119,9 +122,11 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 database.lockerDao().insertLockerItem(lockerEntity)
 
+                var awaitedUserConfirmation = false
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                     val intentSender = mediaRepository.createDeleteRequest(listOf(item))
                     if (intentSender != null) {
+                        awaitedUserConfirmation = true
                         _deleteIntentSender.emit(intentSender)
                     } else {
                         mediaRepository.deleteMedia(item)
@@ -132,10 +137,13 @@ class ViewerViewModel(application: Application) : AndroidViewModel(application) 
                     } catch (_: Exception) {}
                 }
 
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    onComplete()
+                if (!awaitedUserConfirmation) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        onComplete()
+                    }
                 }
             } catch (e: Exception) {
+                lockerManager.deleteEncryptedFile(encryptedName)
                 android.util.Log.e("ViewerViewModel", "Error moving to locker", e)
             }
         }

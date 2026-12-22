@@ -43,15 +43,19 @@ fun GalleryThumbnail(
     val context = LocalContext.current
 
     // Remember the ImageRequest to avoid building new objects on every frame/recomposition
-    val imageRequest = remember(item.uri) {
+    val imageRequest = remember(item.uri, item.dateModified) {
         ImageRequest.Builder(context)
             .data(item.uri)
-            .memoryCacheKey("${item.uri}_thumb")
+            .memoryCacheKey("${item.uri}_${item.dateModified}_thumb")
             .size(500) // Super sharp supersampled thumbnail for 1080p/1440p displays
             .precision(coil.size.Precision.INEXACT)
             .allowHardware(true)
             .allowRgb565(false)
             .crossfade(false) // Snappy instant display, removes animation jank during fling
+            .setParameter(
+                com.gallery.app.core.media.MediaStoreThumbnailFetcher.Factory.PARAM_IS_THUMBNAIL,
+                true
+            )
             .build()
     }
 
@@ -68,7 +72,7 @@ fun GalleryThumbnail(
     ) {
         AsyncImage(
             model = imageRequest,
-            contentDescription = null,
+            contentDescription = item.displayName,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
         )
